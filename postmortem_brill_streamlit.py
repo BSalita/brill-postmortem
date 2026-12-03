@@ -65,12 +65,13 @@ from mlBridge.mlBridgePostmortemLib import (
 )
 from mlBridge.mlBridgeLib import cast_numeric_display_columns
 import brill_postmortem_api_client as brill_api
+import brill_key_plays as key_plays
 from brill_board_flags import ALL_ENTRANTS, apply_board_flags
 
 
 BRILL_SITE_URL = 'https://brill.aalborgdata.dk'
-# How many of the latest closed tournaments the sidebar offers.
-TOURNAMENT_LIMIT = 10
+# How many of the latest closed tournaments the sidebar offers (BRILL_TOURNAMENT_LIMIT for tests on older ones).
+TOURNAMENT_LIMIT = int(os.environ.get('BRILL_TOURNAMENT_LIMIT') or 10)
 
 _TOURNAMENT_KEY = 'brill_tournament_select'
 _ENTRANT_KEY = 'brill_entrant_select'
@@ -258,6 +259,10 @@ def change_game_state():
             return
 
         assert df.select(pl.col(pl.Object)).is_empty(), f"Found Object columns: {[col for col, dtype in df.schema.items() if dtype == pl.Object]}"
+        # Key plays from the card-play deal index (squeezes, endplays, coups): a Key_Play column when the
+        # explainer's API answers and the event is in its index; otherwise the report is as before.
+        st.session_state.brill_key_plays = key_plays.fetch_event(tournament_id)
+        df = key_plays.add_key_play_column(df, st.session_state.brill_key_plays)
         st.session_state.brill_meta = meta
         st.session_state.brill_base_df = df
         st.session_state.brill_ranking = ranking
@@ -361,6 +366,33 @@ def entrant_changed():
     st.session_state[_FAVORITE_KEY] = favorite_after_pick(st.session_state.get(_ENTRANT_KEY))
     st.session_state.sql_query_mode = False
     apply_entrant(keep_hand_expectations=True)
+
+
+# The board results table ("Boards Your Partnership Played") gets the Key_Play column after Contract when the
+# event's key plays are loaded. Done here, not in default.favorites.json, whose SQL MCP clients also run.
+_KEY_PLAY_TABLE_MARK = 'WHERE Boards_We_Played = True ORDER BY Board'
+
+
+def with_key_play_column(sql_query: str) -> str:
+    df = st.session_state.get('df')
+    if (df is None or key_plays.COLUMN not in df.columns or _KEY_PLAY_TABLE_MARK not in sql_query
+            or key_plays.COLUMN in sql_query):
+        return sql_query
+    return sql_query.replace('Contract, ', f'Contract, {key_plays.COLUMN}, ', 1)
+
+
+def write_key_plays() -> None:
+    """The entrant's key plays in one line, and the Key plays section (filter, table, drill-down)."""
+    answer = st.session_state.get('brill_key_plays')
+    if not key_plays.is_available(answer):
+        return
+    entrant = st.session_state.get('player_id')
+    line = (key_plays.field_line(answer) if entrant == ALL_ENTRANTS
+            else key_plays.summary_line(answer, entrant))
+    if line:
+        st.markdown(f'**{line}**')
+    key_plays.render_section(st.session_state.get(_TOURNAMENT_KEY), entrant, st.session_state.get('df'), answer,
+                             ALL_ENTRANTS)
 
 
 ASSISTANT_LOGO_URL = 'https://github.com/BSalita/acbl-postmortem/blob/master/assets/logo_assistant.gif?raw=true' # 🥸 todo: put into config. must have raw=true for github url.
@@ -538,6 +570,7 @@ def reset_game_data():
         'game_url': None,
         'brill_meta': None,
         'brill_pbn_text': None,
+        'brill_key_plays': None,
         'analysis_started': False,
         'vetted_prompts': [],
         'pdf_assets': [],
@@ -623,8 +656,8 @@ class PostmortemBrill(PostmortemBase):
         initialize_website_specific()
 
     def process_prompt_macros(self, sql_query):
-        """Process app-specific prompt macros."""
-        return super().process_prompt_macros(sql_query)
+        """Process app-specific prompt macros, and add the Key_Play column to the board results table."""
+        return super().process_prompt_macros(with_key_play_column(sql_query))
 
     def create_sidebar(self):
         """Create app-specific sidebar."""
@@ -636,7 +669,8 @@ class PostmortemBrill(PostmortemBase):
         sync_url_params_from_state()
 
     def write_report(self):
-        """Use the standard report generation from base class."""
+        """The key-play summary and section, then the standard report from the base class."""
+        write_key_plays()
         self.write_standard_report()
 
     def ask_sql_query(self):
