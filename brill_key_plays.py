@@ -22,6 +22,8 @@ from typing import Any, Dict, List, Optional
 
 import polars as pl
 
+import explain_feedback
+
 PLAY_EXPLAIN_API_BASE_URL = os.environ.get('PLAY_EXPLAIN_API_BASE_URL', 'http://127.0.0.1:8539').rstrip('/')
 HEADERS = {'User-Agent': 'brill-postmortem/1.0'}
 COLUMN = 'Key_Play'
@@ -277,6 +279,12 @@ def render_drill_down(tournament_id: str, board: int, entrant: str) -> None:
     if t.get('key_play'):
         head += f". Key play: {'; '.join(k['cell'] for k in t['key_plays'])}"
     st.markdown(head)
+    if t.get('key_play'):
+        explain_feedback.flag(key=f'kp-{tournament_id}-{board}-{entrant}', kind='card', route='/play/key_plays',
+                              params={'tournament': tournament_id, 'board': int(board), 'entrant': entrant},
+                              shown={'title': '; '.join(k['cell'] for k in t['key_plays']),
+                                     'version': answer.get('version')},
+                              deal_ref={'event': tournament_id, 'board': int(board)}, label='Flag this key play')
     frame = cards_frame(t)
     if frame.is_empty():
         st.info('No labeled cards at this table.')
@@ -289,12 +297,14 @@ def render_drill_down(tournament_id: str, board: int, entrant: str) -> None:
               for i in order}
     i = st.selectbox('Card', options=order, format_func=labels.get, key=f'brill_key_card_{board}_{entrant}')
     b1, b2 = st.columns(2)
-    which = None
+    # the answer stays on screen (and can be flagged) until another card or answer is asked for
+    shown_key = f'brill_key_shown_{board}_{entrant}'
     if b1.button('Explain this card', key=f'brill_key_explain_{board}_{entrant}'):
-        which = 'explain'
+        st.session_state[shown_key] = ('explain', i)
     if b2.button('Line of play', key=f'brill_key_line_{board}_{entrant}'):
-        which = 'line'
-    if which:
+        st.session_state[shown_key] = ('line', i)
+    which, at = st.session_state.get(shown_key) or (None, None)
+    if which and at == i:
         with st.spinner('Morty is playing the position...'):
             out = fetch_call(cards[i][which])
         if 'error' in out:
@@ -303,4 +313,12 @@ def render_drill_down(tournament_id: str, board: int, entrant: str) -> None:
             st.caption("Morty's own analysis of this position: the card Morty would play and why"
                        if which == 'explain' else "Morty's line of play from this card, played out double dummy "
                                                   "on the layouts Morty sampled")
-            st.markdown(demote_headings(out.get('markdown') or ''))
+            md = out.get('markdown') or ''
+            st.markdown(demote_headings(md))
+            route, params = explain_feedback.route_params(cards[i][which]['url'])
+            explain_feedback.flag(key=f'kc-{tournament_id}-{board}-{entrant}-{which}-{i}', kind='card', route=route,
+                                  params=params,
+                                  shown={'title': md.split('\n', 1)[0].lstrip('# ')[:200],
+                                         'digest': explain_feedback.digest(md),
+                                         'card_played': str(cards[i]['card'])[:4], 'version': out.get('version')},
+                                  deal_ref={'event': tournament_id, 'board': int(board)})
