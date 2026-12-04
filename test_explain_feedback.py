@@ -9,10 +9,15 @@ import tempfile
 
 import explain_feedback as F
 
-BOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'morty-book')
+import pytest
+
+# morty-book's feedback.py (the store): beside this repo in the dev tree, or MORTY_BOOK; skipped elsewhere
+BOOK = os.environ.get('MORTY_BOOK') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'morty-book')
 
 
 def _store():
+    if not os.path.exists(os.path.join(BOOK, 'feedback.py')):
+        pytest.skip('morty-book feedback.py not found (set MORTY_BOOK)')
     sys.path.insert(0, BOOK)
     import feedback
     return feedback
