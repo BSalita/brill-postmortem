@@ -281,7 +281,7 @@ def render_drill_down(tournament_id: str, board: int, entrant: str) -> None:
     st.markdown(head)
     if t.get('key_play'):
         explain_feedback.flag(key=f'kp-{tournament_id}-{board}-{entrant}', kind='card', route='/play/key_plays',
-                              params={'tournament': tournament_id, 'board': int(board), 'entrant': entrant},
+                              params={'tournament': tournament_id, 'board': int(board), 'entrant': entrant, 'cards': 'true'},
                               shown={'title': '; '.join(k['cell'] for k in t['key_plays']),
                                      'version': answer.get('version')},
                               deal_ref={'event': tournament_id, 'board': int(board)}, label='Flag this key play')
@@ -316,7 +316,8 @@ def render_drill_down(tournament_id: str, board: int, entrant: str) -> None:
             md = out.get('markdown') or ''
             st.markdown(demote_headings(md))
             route, params = explain_feedback.route_params(cards[i][which]['url'])
-            explain_feedback.flag(key=f'kc-{tournament_id}-{board}-{entrant}-{which}-{i}', kind='card', route=route,
+            explain_feedback.flag(key=f'kc-{tournament_id}-{board}-{entrant}-{which}-{i}',
+                                  kind='lead' if route.startswith('/lead') else 'card', route=route,
                                   params=params,
                                   shown={'title': md.split('\n', 1)[0].lstrip('# ')[:200],
                                          'digest': explain_feedback.digest(md),
