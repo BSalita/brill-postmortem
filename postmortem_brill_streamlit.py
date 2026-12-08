@@ -66,6 +66,7 @@ from mlBridge.mlBridgePostmortemLib import (
 from mlBridge.mlBridgeLib import cast_numeric_display_columns
 import brill_postmortem_api_client as brill_api
 import brill_key_plays as key_plays
+import brill_book_rules as book_rules
 from brill_board_flags import ALL_ENTRANTS, apply_board_flags
 
 
@@ -263,6 +264,10 @@ def change_game_state():
         # explainer's API answers and the event is in its index; otherwise the report is as before.
         st.session_state.brill_key_plays = key_plays.fetch_event(tournament_id)
         df = key_plays.add_key_play_column(df, st.session_state.brill_key_plays)
+        # Book rules of our Novel entrant's calls (who decided, chapter, row, condition): a Book_Rule column when
+        # the event has a Novel table and the seat router answers; otherwise the report is as before.
+        st.session_state.brill_book_rules = book_rules.fetch_event(df, tournament_id)
+        df = book_rules.add_book_rule_column(df, st.session_state.brill_book_rules)
         st.session_state.brill_meta = meta
         st.session_state.brill_base_df = df
         st.session_state.brill_ranking = ranking
@@ -374,11 +379,21 @@ _KEY_PLAY_TABLE_MARK = 'WHERE Boards_We_Played = True ORDER BY Board'
 
 
 def with_key_play_column(sql_query: str) -> str:
+    """The board results table with Key_Play after Contract, then Book_Rule (only when the entrant under review
+    is a Novel entrant or the whole field: the other entrants' cells would all be empty)."""
     df = st.session_state.get('df')
-    if (df is None or key_plays.COLUMN not in df.columns or _KEY_PLAY_TABLE_MARK not in sql_query
-            or key_plays.COLUMN in sql_query):
+    if df is None or _KEY_PLAY_TABLE_MARK not in sql_query:
         return sql_query
-    return sql_query.replace('Contract, ', f'Contract, {key_plays.COLUMN}, ', 1)
+    extra = []
+    if key_plays.COLUMN in df.columns and key_plays.COLUMN not in sql_query:
+        extra.append(key_plays.COLUMN)
+    entrant = st.session_state.get('player_id')
+    if (book_rules.COLUMN in df.columns and book_rules.COLUMN not in sql_query
+            and (entrant in book_rules.NOVEL_ENTRANTS or entrant == ALL_ENTRANTS)):
+        extra.append(book_rules.COLUMN)
+    if not extra:
+        return sql_query
+    return sql_query.replace('Contract, ', 'Contract, ' + ''.join(f'{c}, ' for c in extra), 1)
 
 
 def write_key_plays() -> None:
@@ -393,6 +408,22 @@ def write_key_plays() -> None:
         st.markdown(f'**{line}**')
     key_plays.render_section(st.session_state.get(_TOURNAMENT_KEY), entrant, st.session_state.get('df'), answer,
                              ALL_ENTRANTS)
+
+
+def write_book_rules() -> None:
+    """For our Novel entrant (or the whole field): who decided its calls, in one line, and the Book rules section."""
+    answers = st.session_state.get('brill_book_rules')
+    if not answers:
+        return
+    entrant = st.session_state.get('player_id')
+    if entrant == ALL_ENTRANTS:
+        lines = [book_rules.summary_line(answers, name) for name in book_rules.NOVEL_ENTRANTS]
+    else:
+        lines = [book_rules.summary_line(answers, entrant)]
+    for line in lines:
+        if line:
+            st.markdown(f'**{line}**')
+    book_rules.render_section(st.session_state.get('df'), answers, entrant, ALL_ENTRANTS)
 
 
 ASSISTANT_LOGO_URL = 'https://github.com/BSalita/acbl-postmortem/blob/master/assets/logo_assistant.gif?raw=true' # 🥸 todo: put into config. must have raw=true for github url.
@@ -419,6 +450,10 @@ def render_sidebar_brand(title: str) -> None:
 def create_sidebar():
     render_sidebar_brand("Brill Postmortem")
     st.sidebar.caption('Build:'+st.session_state.app_datetime)
+    if book_rules.SEAT_API_BASE_URL:
+        # only the internal (tailnet) instance sets SEAT_API_BASE_URL: the public site never shows book rules
+        st.sidebar.warning("Internal view: shows the book's rules behind Morty AI Novel GIB's calls. "
+                           "Tailnet only; do not share.")
 
     tournaments = load_tournaments()
     if not tournaments:
@@ -571,6 +606,7 @@ def reset_game_data():
         'brill_meta': None,
         'brill_pbn_text': None,
         'brill_key_plays': None,
+        'brill_book_rules': None,
         'analysis_started': False,
         'vetted_prompts': [],
         'pdf_assets': [],
@@ -669,8 +705,9 @@ class PostmortemBrill(PostmortemBase):
         sync_url_params_from_state()
 
     def write_report(self):
-        """The key-play summary and section, then the standard report from the base class."""
+        """The key-play and book-rule summaries and sections, then the standard report from the base class."""
         write_key_plays()
+        write_book_rules()
         self.write_standard_report()
 
     def ask_sql_query(self):
