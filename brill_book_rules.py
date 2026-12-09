@@ -21,6 +21,16 @@ returns None or an empty result and the postmortem looks as before (no Book_Rule
     df = add_book_rule_column(df, answers)          # Book_Rule: '1N book+search 01-openings 1.10 "..."' or null
     summary_line(answers, 'MortyAINovel')           # "Morty AI Novel GIB's 21 calls: book 5, ..."
     render_section(df, answers, entrant)            # one row per call: chapter, section, row, condition, rule id
+
+Network robots (2026-12-09; the user: "yes, do the citations on the network robots"): Morty AI (Brill name MortyAI)
+bids with networks and search, not from a book, and Brill reaches it on prod BEN's own API. Its calls never change;
+the router's /seat/morty/cite matches each one against the GIB book's row for the hand there (cite server), and the
+call gets an agreement instead of decidedBy:
+
+    book_agrees   the book's row gives the robot's call
+    book_differs  a specific row of the book says another call (Book call)
+    no_rule       only the table's catch-all "otherwise" row matched: the book has no specific rule here
+    none          no row of the book applies
 """
 from __future__ import annotations
 
@@ -38,6 +48,13 @@ import polars as pl
 SEAT_API_BASE_URL = (os.environ.get('SEAT_API_BASE_URL') or '').rstrip('/')
 # Brill entrant name -> the seat router's entrant path. Only book-driven (Novel) entrants cite a book.
 NOVEL_ENTRANTS: Dict[str, str] = json.loads(os.environ.get('BRILL_NOVEL_ENTRANTS') or '{"MortyAINovel": "novel"}')
+# Network robots whose calls are matched against their system's book (router /seat/<path>/cite, agreement). They
+# join NOVEL_ENTRANTS, which the app reads as "every entrant whose calls are cited" (the name is the app's).
+NETWORK_ENTRANTS: Dict[str, str] = json.loads(os.environ.get('BRILL_NETWORK_ENTRANTS') or '{"MortyAI": "morty"}')
+NOVEL_ENTRANTS = {**NETWORK_ENTRANTS, **NOVEL_ENTRANTS}
+AGREEMENT = {'book_agrees': 'agrees with the book', 'book_differs': 'differs from the book',
+             'no_rule': 'no specific rule', 'none': 'no book row'}
+WHO = {'NN': 'network', 'Simulation': 'search'}
 HEADERS = {'User-Agent': 'brill-postmortem/1.0'}
 COLUMN = 'Book_Rule'
 _SESSION_KEY = 'brill_book_rules_cache'
@@ -168,7 +185,19 @@ def place(c: Dict[str, Any]) -> str:
 
 def call_text(c: Dict[str, Any]) -> str:
     """One call in the board table: '1♥ book+search 02-responses 1.4 "HCP 6+, 4+ hearts"'; an overruled row
-    names the book's call: '3NT search overruled 04-rebid 2.7 (book 4♥) "..."'."""
+    names the book's call: '3NT search overruled 04-rebid 2.7 (book 4♥) "..."'. A network robot's call:
+    '1♥ agrees with the book 02-responses 1.4 "..."', '3NT differs from the book 04-rebid 2.7 (book 4♥) "..."',
+    'X no specific rule'."""
+    if c.get('agreement'):
+        a = c['agreement']
+        parts = [nice_call(c.get('call')), AGREEMENT.get(a, a)]
+        if c.get('rule') and a in ('book_agrees', 'book_differs'):
+            parts.append(place(c))
+            if a == 'book_differs' and c.get('bookCall'):
+                parts.append(f"(book {nice_call(c['bookCall'])})")
+            if c.get('when') and c['when'] != 'otherwise':
+                parts.append(f'"{c["when"]}"')
+        return ' '.join(p for p in parts if p)
     decided = c.get('decidedBy') or 'none'
     parts = [nice_call(c.get('call')), DECIDED.get(decided, decided)]
     if c.get('rule'):
@@ -208,15 +237,24 @@ def call_rows(answers: Optional[Dict[Tuple[int, str], Dict]], entrant: Optional[
             margin = c.get('searchMargin') if c.get('searchMargin') is not None else c.get('lookaheadDiff')
             index = c.get('index')
             before = ' '.join(nice_call(x) for x in auction[:index]) if isinstance(index, int) else None
+            network = bool(c.get('agreement'))
+            # a network robot: who decided is the robot's own (network alone, or its search); the book only agrees
+            # or not. Its catch-all rows ("otherwise") are shown as "no specific rule", without the row.
+            decided = (WHO.get(c.get('who'), c.get('who')) if network else c.get('decidedBy')) or 'none'
+            catch_all = network and c.get('agreement') in ('no_rule', 'none')
             out.append({
                 'Board': board, 'Entrant': name, 'Call_No': n,
                 'Auction_Before': before or ('(first call)' if index == 0 else None),
-                'Call': nice_call(c.get('call')), 'Decided_By': c.get('decidedBy') or 'none',
-                'Book_Call': nice_call(c.get('bookCall')) if c.get('bookCall') else None,
-                'Chapter': chapter_label(c.get('chapter')) or None, 'Section': c.get('section'),
-                'Row': str(c['row']) if c.get('row') is not None else None, 'Condition': c.get('when'),
-                'Terms': '; '.join(f'{k}: {v}' for k, v in (c.get('terms') or {}).items()) or None,
-                'Search_Margin': margin, 'Rule_Id': c.get('rule'),
+                'Call': nice_call(c.get('call')), 'Decided_By': decided,
+                'Agreement': AGREEMENT.get(c['agreement'], c['agreement']) if network else None,
+                'Book_Call': (nice_call(c.get('bookCall')) if c.get('bookCall') and not catch_all
+                              and (not network or c.get('agreement') == 'book_differs') else None),
+                'Chapter': None if catch_all else chapter_label(c.get('chapter')) or None,
+                'Section': None if catch_all else c.get('section'),
+                'Row': str(c['row']) if c.get('row') is not None and not catch_all else None,
+                'Condition': None if catch_all else c.get('when'),
+                'Terms': None if catch_all else '; '.join(f'{k}: {v}' for k, v in (c.get('terms') or {}).items()) or None,
+                'Search_Margin': margin, 'Rule_Id': None if catch_all else c.get('rule'),
                 'Source': {'log': 'at the table', 'recomputed': 'recomputed'}.get(c.get('source'), c.get('source')),
             })
     return out
@@ -224,30 +262,43 @@ def call_rows(answers: Optional[Dict[Tuple[int, str], Dict]], entrant: Optional[
 
 def calls_frame(answers, entrant=None) -> pl.DataFrame:
     schema = {'Board': pl.Int64, 'Entrant': pl.String, 'Call_No': pl.Int64, 'Auction_Before': pl.String,
-              'Call': pl.String, 'Decided_By': pl.String, 'Book_Call': pl.String, 'Chapter': pl.String,
-              'Section': pl.String, 'Row': pl.String, 'Condition': pl.String, 'Terms': pl.String,
-              'Search_Margin': pl.Float64, 'Rule_Id': pl.String, 'Source': pl.String}
-    return pl.DataFrame(call_rows(answers, entrant), schema=schema)
+              'Call': pl.String, 'Decided_By': pl.String, 'Agreement': pl.String, 'Book_Call': pl.String,
+              'Chapter': pl.String, 'Section': pl.String, 'Row': pl.String, 'Condition': pl.String,
+              'Terms': pl.String, 'Search_Margin': pl.Float64, 'Rule_Id': pl.String, 'Source': pl.String}
+    frame = pl.DataFrame(call_rows(answers, entrant), schema=schema)
+    if frame['Agreement'].null_count() == frame.height:      # Novel entrants only: no Agreement column
+        frame = frame.drop('Agreement')
+    return frame
 
 
 def counts(answers, entrant=None) -> Dict[str, int]:
+    """Calls by Decided_By (Novel entrants) or by agreement (network robots: key 'agreement:<value>')."""
     out: Dict[str, int] = {}
+    inv = {v: k for k, v in AGREEMENT.items()}
     for r in call_rows(answers, entrant):
-        out[r['Decided_By']] = out.get(r['Decided_By'], 0) + 1
+        k = f"agreement:{inv.get(r['Agreement'], r['Agreement'])}" if r.get('Agreement') else r['Decided_By']
+        out[k] = out.get(k, 0) + 1
     return out
 
 
 def summary_line(answers, entrant: Optional[str]) -> Optional[str]:
     """"MortyAINovel's 23 calls: 5 by the book, 12 by the book with the search agreeing, 6 by the search over the
-    book." None when the entrant is not a Novel entrant or has no answered table."""
+    book." A network robot: "MortyAI's 23 calls: 18 agreeing with its book, 3 differing from a book rule, 2 where
+    the book has no specific rule." None when the entrant is not cited or has no answered table."""
     if not answers or entrant not in NOVEL_ENTRANTS:
         return None
     n = counts(answers, entrant)
     total = sum(n.values())
     if not total:
         return None
-    words = [(n.get('book', 0), 'by the book'), (n.get('book+search', 0), 'by the book with the search agreeing'),
-             (n.get('search', 0), 'by the search over the book'), (n.get('none', 0), 'with no book row')]
+    if any(k.startswith('agreement:') for k in n):           # a network robot's citations
+        words = [(n.get('agreement:book_agrees', 0), 'agreeing with its book'),
+                 (n.get('agreement:book_differs', 0), 'differing from a book rule'),
+                 (n.get('agreement:no_rule', 0), 'where the book has no specific rule'),
+                 (n.get('agreement:none', 0) + n.get('none', 0), 'with no book row')]
+    else:
+        words = [(n.get('book', 0), 'by the book'), (n.get('book+search', 0), 'by the book with the search agreeing'),
+                 (n.get('search', 0), 'by the search over the book'), (n.get('none', 0), 'with no book row')]
     return (f"{entrant}'s {total} call{'' if total == 1 else 's'}: "
             + ', '.join(f'{k} {w}' for k, w in words if k) + '.')
 
@@ -258,7 +309,11 @@ SECTION_HELP = (
     "matchpoint share); *search* = the search overruled the book (Book call and Row are the overruled ones; "
     "Search margin: the chosen call's value over the book's); *none* = no row applies. **Rule id** stays the same "
     "while the row is unchanged in the book. **Source**: *at the table* = the citation the bidder gave with its "
-    "call; *recomputed* = calls made before citations went live (2026-12-08 20:33 CET), cited again from the same book.")
+    "call; *recomputed* = calls made before citations went live (2026-12-08 20:33 CET), cited again from the same book. "
+    "Morty AI bids with networks and search, not from a book: its calls are matched against the GIB book "
+    "(**Agreement**: *agrees with the book*; *differs from the book*, with the row and its Book call; *no specific "
+    "rule* = only the table's catch-all row matched, so no row is shown; **Decided by** is Morty AI's own: "
+    "*network* or *search*, when known).")
 
 
 def render_section(df: Optional[pl.DataFrame], answers, entrant: Optional[str], all_entrants: str) -> None:

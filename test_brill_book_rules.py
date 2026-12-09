@@ -99,3 +99,38 @@ def test_section_rows_and_summary():
         "MortyAINovel's 3 calls: 1 by the book with the search agreeing, 1 by the search over the book, "
         "1 with no book row.")
     assert br.summary_line(answers, 'Pat Example') is None
+
+
+# Morty AI (a network robot, 2026-12-09): the same table as MortyAI; its calls matched against the GIB book.
+NET_ANSWER = {'entrant': 'morty', 'seat': 'S', 'book': 'gib', 'bookCommit': 'c3b-efd996df', 'calls': [
+    {'index': 2, 'call': '2H', 'source': 'recomputed', 'agreement': 'book_agrees', 'chapter': '02-responses.md',
+     'row': 'M.11', 'rule': '0000aaaa', 'bookCall': '2H', 'when': 'HCP 6+, 3+ hearts', 'who': 'NN'},
+    {'index': 6, 'call': '3C', 'source': 'recomputed', 'agreement': 'book_differs', 'chapter': '09-resp2.md',
+     'row': 'RM.1', 'rule': '0000bbbb', 'bookCall': '4H', 'when': 'partner bid notrump'},
+    {'index': 10, 'call': 'PASS', 'source': 'recomputed', 'agreement': 'no_rule', 'chapter': '09-resp2.md',
+     'row': 'RM.9', 'rule': '0000cccc', 'bookCall': '4S', 'when': 'otherwise', 'who': 'Simulation'},
+]}
+
+
+def test_network_robot_morty_ai(monkeypatch):
+    assert br.NOVEL_ENTRANTS.get('MortyAI') == 'morty' and br.NOVEL_ENTRANTS.get('MortyAINovel') == 'novel'
+    asked = []
+    monkeypatch.setattr(br, '_get', lambda path, params, timeout=10.0: asked.append(path) or dict(NET_ANSWER))
+    monkeypatch.setattr(br, 'SEAT_API_BASE_URL', 'http://127.0.0.1:8560/seat')
+    mrow = dict(ROW, Entrant='MortyAI')
+    answers = br.fetch_event(pl.DataFrame([mrow, ROW, OTHER]), 'tid-net')
+    assert sorted(asked) == ['/morty/cite', '/novel/cite']
+    out = br.add_book_rule_column(pl.DataFrame([mrow]), {(1, 'MortyAI'): NET_ANSWER})
+    assert out[br.COLUMN][0] == ('2♥ agrees with the book 02-responses M.11 "HCP 6+, 3+ hearts" | '
+                                 '3♣ differs from the book 09-resp2 RM.1 (book 4♥) "partner bid notrump" | '
+                                 'Pass no specific rule')
+    frame = br.calls_frame({(1, 'MortyAI'): dict(NET_ANSWER, auction=br.auction_of(ROW))}, 'MortyAI')
+    assert frame['Agreement'].to_list() == ['agrees with the book', 'differs from the book', 'no specific rule']
+    assert frame['Decided_By'].to_list() == ['network', 'none', 'search']
+    assert frame['Book_Call'].to_list() == [None, '4♥', None]
+    assert frame['Row'].to_list() == ['M.11', 'RM.1', None] and frame['Rule_Id'][2] is None
+    assert br.summary_line({(1, 'MortyAI'): NET_ANSWER}, 'MortyAI') == (
+        "MortyAI's 3 calls: 1 agreeing with its book, 1 differing from a book rule, 1 where the book has no specific "
+        "rule.")
+    # the Novel entrant's frame has no Agreement column
+    assert 'Agreement' not in br.calls_frame({(1, 'MortyAINovel'): dict(ANSWER, auction=br.auction_of(ROW))}).columns
